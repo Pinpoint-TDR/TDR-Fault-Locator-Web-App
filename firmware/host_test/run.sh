@@ -1,7 +1,7 @@
 #!/bin/sh
 cd "$(dirname "$0")" || exit 1
 SRC=../src
-INC="-std=c++17 -Wall -I stubs -I $SRC"
+INC="-std=c++17 -Wall -I stubs -I $SRC $SAN"   # SAN="-fsanitize=address,undefined" sh run.sh   also checks for memory errors
 fail() { echo "FAILED: $1"; exit 1; }
 
 g++ $INC host_si.cpp -o /tmp/tdr_si || fail "compiling host_si.cpp"
@@ -15,6 +15,10 @@ g++ $INC host_pkt.cpp -o /tmp/tdr_pkt || fail "compiling host_pkt.cpp"
 node feed.js /tmp/tdr_pkt.bin || fail "decoding packets with device.js"
 g++ $INC host_fill.cpp -o /tmp/tdr_fill || fail "compiling host_fill.cpp"
 /tmp/tdr_fill || fail "fillSlots check"
+for t in result cmd screen proto main; do
+  g++ $INC host_$t.cpp -o /tmp/tdr_$t || fail "compiling host_$t.cpp"
+  /tmp/tdr_$t || fail "host_$t.cpp checks"
+done
 # The warning text must match what the web app parses: /SAMPLER_OVERRUN idx=(-?\d+) missed=(\d+)/ (agreed with David)
 FMT=$(sed -n 's/.*Serial.printf("\(WARN: SAMPLER_OVERRUN[^"]*\)\\n".*/\1/p' $SRC/main.cpp)
 [ -n "$FMT" ] || fail "WARN: SAMPLER_OVERRUN printf not found in main.cpp"

@@ -22,7 +22,8 @@ inline void attachInterrupt(int, void (*)(), int) {}
 inline void analogReadResolution(int) {}
 inline void analogSetPinAttenuation(int, int) {}
 inline int analogRead(int) { return 0; }
-inline unsigned long millis() { return 0; }
+inline unsigned long g_millis = 0;                       // tests set this to move time
+inline unsigned long millis() { return g_millis; }
 inline unsigned long micros() { return 0; }
 inline void delay(unsigned long) {}
 inline void yield() {}
@@ -39,13 +40,19 @@ inline void timerAlarmWrite(hw_timer_t*, uint64_t, bool) {}
 inline void timerAlarmEnable(hw_timer_t*) {}
 inline void timerWrite(hw_timer_t*, uint64_t) {}
 #endif
+#include <string>
+// Serial for host tests: tests put bytes in `in`; everything the firmware prints goes to `log`
+// (and to stderr when `echo` is true); packet bytes go to stdout, or into `bin` when `capture` is true.
 struct HardwareSerial {
+  std::string in, log, bin; size_t pos = 0; bool echo = false, capture = false;
   void begin(unsigned long) {}
-  int available() { return 0; }
-  int read() { return -1; }
+  int available() { return (int)(in.size() - pos); }
+  int read() { return pos < in.size() ? (unsigned char)in[pos++] : -1; }
   void flush() {}
-  size_t write(const uint8_t* b, size_t n) { return fwrite(b, 1, n, stdout); }
-  void println(const char* s) { fprintf(stderr, "%s\n", s); }
-  __attribute__((format(printf, 2, 3))) void printf(const char* f, ...) { va_list ap; va_start(ap, f); vfprintf(stderr, f, ap); va_end(ap); }
+  void feed(const char* s) { in += s; }
+  void reset() { in.clear(); log.clear(); bin.clear(); pos = 0; }
+  size_t write(const uint8_t* b, size_t n) { if (capture) { bin.append((const char*)b, n); return n; } return fwrite(b, 1, n, stdout); }
+  void println(const char* s) { log += s; log += "\n"; if (echo) fprintf(stderr, "%s\n", s); }
+  __attribute__((format(printf, 2, 3))) void printf(const char* f, ...) { char t[160]; va_list ap; va_start(ap, f); vsnprintf(t, sizeof t, f, ap); va_end(ap); log += t; if (echo) fputs(t, stderr); }
 };
-static HardwareSerial Serial;
+inline HardwareSerial Serial;
