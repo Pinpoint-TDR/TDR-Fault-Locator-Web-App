@@ -51,9 +51,9 @@ int main() {
       o = run(r, longLine, t);
       CHECK(o.lines.empty() && o.start == 0 && o.stop == 0);
       o = run(r, "S", t); CHECK(o.start == 1); }
-    { CommandReader r; std::string exact = "R" + std::string(CommandReader::LINE_MAX - 2, 'x') + "\n";   // longest line that fits
-      o = run(r, exact, t); CHECK(o.lines.size() == 1 && o.lines[0].size() == CommandReader::LINE_MAX - 1); }
-    { CommandReader r; std::string over = "R" + std::string(CommandReader::LINE_MAX - 1, 'x') + "\n";    // one byte too many
+    { CommandReader r; std::string exact = "R" + std::string(CommandReader::CMD_LINE_MAX - 2, 'x') + "\n";   // longest line that fits
+      o = run(r, exact, t); CHECK(o.lines.size() == 1 && o.lines[0].size() == CommandReader::CMD_LINE_MAX - 1); }
+    { CommandReader r; std::string over = "R" + std::string(CommandReader::CMD_LINE_MAX - 1, 'x') + "\n";    // one byte too many
       o = run(r, over, t); CHECK(o.lines.empty()); }
 
     // a half line whose newline never arrives must not swallow the next real command
@@ -73,7 +73,7 @@ int main() {
           unsigned char c = (unsigned char)(g() & 0xFF);
           tt += g() % 3;
           CmdEvent e = r.feed((char)c, tt);
-          if (e == CMD_LINE) { events++; CHECK(r.line()[0] == 'R' && strlen(r.line()) < CommandReader::LINE_MAX); }
+          if (e == CMD_LINE) { events++; CHECK(r.line()[0] == 'R' && strlen(r.line()) < CommandReader::CMD_LINE_MAX); }
           if (e == CMD_START) CHECK(c == 'S');
           if (e == CMD_STOP)  CHECK(c == 'I');
       }

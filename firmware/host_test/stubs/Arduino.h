@@ -4,6 +4,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
+// macOS and some other C libraries define these as macros (LINE_MAX is 2048 there). The firmware must not use them as names.
+#define LINE_MAX 2048
 #ifndef ESP_ARDUINO_VERSION_MAJOR
 #define ESP_ARDUINO_VERSION_MAJOR 3
 #endif

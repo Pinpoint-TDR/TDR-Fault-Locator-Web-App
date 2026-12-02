@@ -24,7 +24,7 @@ enum CmdEvent : uint8_t { CMD_NONE = 0, CMD_START, CMD_STOP, CMD_LINE };
 class CommandReader {
 public:
     static const uint32_t LINE_TIMEOUT_MS = 100;
-    static const size_t   LINE_MAX        = 40;      // longest accepted line, including "RES,"
+    static const size_t   CMD_LINE_MAX        = 40;      // longest accepted line, including "RES,"
 
     // nowMs: current time in ms. Returns what this byte completed, if anything.
     CmdEvent feed(char c, uint32_t nowMs) {
@@ -33,7 +33,7 @@ public:
 
         if (state == 1) {                                            // collecting a line
             if (c == '\n' || c == '\r') { buf[len] = '\0'; state = 0; return CMD_LINE; }
-            if (len < LINE_MAX - 1)     { buf[len++] = c; return CMD_NONE; }
+            if (len < CMD_LINE_MAX - 1)     { buf[len++] = c; return CMD_NONE; }
             state = 2;                                               // too long: skip the rest of it
             return CMD_NONE;
         }
@@ -50,7 +50,7 @@ public:
     const char* line() const { return buf; }                         // valid after CMD_LINE until the next feed()
 
 private:
-    char     buf[LINE_MAX] = {0};
+    char     buf[CMD_LINE_MAX] = {0};
     size_t   len           = 0;
     uint8_t  state         = 0;                                      // 0 normal, 1 collecting, 2 skipping
     uint32_t lastByteMs    = 0;
