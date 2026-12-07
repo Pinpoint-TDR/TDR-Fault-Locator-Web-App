@@ -240,3 +240,5 @@ ol.steps{margin:10px 0 6px 18px;padding:0;display:grid;gap:8px;font-size:13.5px;
 }
 
 .verdict .cablelen{grid-column:1/-1;margin:0 0 4px;padding:8px 12px;border-radius:8px;background:rgba(127,127,127,.14);font-size:14px}
+.verdict .satwarn{background:color-mix(in srgb,var(--short) 16%,transparent);border-left:4px solid var(--short)}
+#lockBox{gap:4px}

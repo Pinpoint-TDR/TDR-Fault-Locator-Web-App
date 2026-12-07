@@ -11,10 +11,11 @@
     get(k, d) { try { const v = localStorage.getItem('tdr.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
     set(k, v) { try { localStorage.setItem('tdr.' + k, JSON.stringify(v)); } catch (e) { /* storage blocked: fine */ } }
   };
-  const DEFAULTS = { vp: 0.66, z0: 120, rise: 3, minStep: 0.05, faultThr: 0.25, scale: 100000, zone: 75, benchFt: '', ignoreM: 0, maxRangeM: 35, openStepV: 2.4, proto: 'sweep', baud: 921600, avg: 4, interval: 100, cmd: 'MEASURE', valueMode: 'volts', bits: 12, vref: 3.3, dt: 1, timeUnit: 'auto', reanalyze: true };
+  const DEFAULTS = { vp: 0.66, z0: 120, rise: 3, minStep: 0.05, faultThr: 0.25, scale: 100000, zone: 75, benchFt: '', ignoreM: 0, maxRangeM: 35, openStepV: 2.4, proto: 'sweep', baud: 921600, avg: 4, interval: 100, cmd: 'MEASURE', valueMode: 'volts', bits: 12, vref: 3.3, dt: 1, timeUnit: 'auto', reanalyze: true, launchIdx: null, vehicle: 'truck' };
   const saved = store.get('cfg', {}); if (saved && !saved.proto) { delete saved.baud; delete saved.cmd; delete saved.dt; }   // settings from before the binary-sweep protocol
-  const S = { cfg: Object.assign({}, DEFAULTS, saved), harness: null, netName: null, net: null, raw: null, ref: null, cmp: null, label: '', result: null, dev: null, meshInfo: '', live: false, hist: [], log: [], calPending: false };
-  const BUILD = '11';   // must match <meta name="tdr-build"> in index.html
+  const S = { cfg: Object.assign({}, DEFAULTS, saved), harness: null, netName: null, net: null, raw: null, ref: null, cmp: null, label: '', result: null, dev: null, meshInfo: '', live: false, hist: [], log: [], calPending: false, lastErr: '' };
+  const BUILD = '14';   // must match <meta name="tdr-build"> in index.html
+  const SAT_MIN = 5;    // samples at full scale before a board capture is called saturated (railSamples in device.js)
   const SAMPLE = window.TDR_HARNESS;
 
   /* ---------------------------------------------------------------- small helpers */
@@ -49,8 +50,19 @@
   function addBench(h) {
     const known = +S.cfg.benchFt > 0, mm = known ? Math.max(100, Math.round(+S.cfg.benchFt * 304.8)) : 100000;   // unknown: 100 m stand-in, the real end is measured
     S.benchAuto = !known;
-    h.nodes = h.nodes || {}; h.nodes.BENCH_TP = [0, -900, 40]; h.nodes.BENCH_END = [mm, -900, 40];
-    h.nets = h.nets || {}; h.nets[BENCH] = { root: 'BENCH_TP', segments: [{ id: 'CABLE', from: 'BENCH_TP', to: 'BENCH_END', length_mm: mm, color: '#d9d9d9' }] };
+    // Drawing only: length_mm is the electrical length and locate() maps distance along the drawn path proportionally, so a long
+    // cable is drawn as a coil inside the rear of the vehicle instead of a straight line many times the vehicle's size.
+    const tp = [0, -500, 40], seg = { id: 'CABLE', from: 'BENCH_TP', to: 'BENCH_END', length_mm: mm, color: '#d9d9d9' };
+    let end;
+    if (mm <= 3800) end = [mm, -500, 40];                                     // fits inside the vehicle: straight
+    else {
+      const cx = 3150, cy = 0, r = 330, z0 = -60, per = 16, turns = Math.min(8, Math.max(1.5, (mm - 2500) / (2 * Math.PI * r)));
+      const pitch = Math.min(40, 280 / turns), via = [[1500, -420, 0], [cx - r, cy, z0]];   // lead back to the coil
+      for (let i = 1; i < Math.round(turns * per); i++) { const a = Math.PI + 2 * Math.PI * i / per; via.push([Math.round(cx + r * Math.cos(a)), Math.round(cy + r * Math.sin(a)), Math.round(z0 + pitch * i / per)]); }
+      end = via.pop(); seg.via = via;
+    }
+    h.nodes = h.nodes || {}; h.nodes.BENCH_TP = tp; h.nodes.BENCH_END = end;
+    h.nets = h.nets || {}; h.nets[BENCH] = { root: 'BENCH_TP', segments: [seg] };
     return h;
   }
   function setHarness(h, keepNet) {
@@ -79,8 +91,8 @@
     let p = null;
     try {
       p = D.parseCapture(text, { timeUnit: fixed ? 's' : S.cfg.timeUnit, valueMode: fixed ? 'volts' : S.cfg.valueMode, bits: S.cfg.bits, vref: S.cfg.vref, sampleInterval: S.cfg.dt * 1e-6 });
-      S.raw = { t: p.t, v: p.v }; S.label = label; analyze(!S.live);
-    } catch (e) { $('devErr').textContent = e.message; setCapturing(false); p = null; }
+      S.raw = { t: p.t, v: p.v, board: !!fixed }; S.label = label; analyze(!S.live);   // fixed: binary sweeps from the board
+    } catch (e) { $('devErr').textContent = e.message; S.lastErr = e.message; setCapturing(false); p = null; }
     // live view on a device that sends one capture per request: ask for the next one
     if (S.live && S.dev && !sweepSerial()) { clearTimeout(liveT); liveT = setTimeout(() => { if (S.live) capture(); }, 300); }
     return p;
@@ -167,16 +179,22 @@
     return rows;
   }
 
-  /** D2: is the line shorted or open right at the board? Looks at the level 4-8 ns after the launch (about the first
-   *  0.4 m) against the full open-circuit step (Setup, "Open-circuit step"). Returns null for a normal capture. */
+  /** D2: is the line shorted or open right at the board? Returns null for a normal capture.
+   *  Short at the connector: the pulse is cancelled within about 0.4 m, so nothing in the trace stays above half of the
+   *  trace's OWN swing for more than CONN_RUN samples (1 sample = about 10 cm of round trip = 5 cm of cable).
+   *  Build 12b: this used to compare against 20% of the fixed "Open-circuit step" (2.4 V, the proof-of-concept board). The
+   *  final board's pulse is smaller, so every short anywhere on the cable failed that test and read as "short at the
+   *  connector". Only the open-at-connector check still uses the open-circuit step. */
   function connectorState(raw) {
+    const CONN_RUN = 7;   // about 0.35 m of cable plus the edge's own width; a short at 1 m is a 10-sample spike
     const v = raw.v, n = v.length; if (!v || n < 120) return null;
     const full = +S.cfg.openStepV > 0 ? +S.cfg.openStepV : 2.4;
-    // Short at the connector: the pulse is cancelled at once, so nothing stays high for more than a few samples
-    // (the board's pre-launch pulses and the launch spike are all under ~8 samples, about 0.4 m).
-    const srt = Float64Array.from(v).sort(), lo = srt[Math.floor(n * 0.05)], thr = lo + 0.2 * full;
+    const srt = Float64Array.from(v).sort(), lo = srt[Math.floor(n * 0.05)], hi = srt[Math.floor(n * 0.995)], sw = hi - lo;
+    if (!(sw > 0.03)) return { kind: 'short', ratio: 0, step: 0 };             // nothing rises at all
+    const thr = lo + 0.5 * sw;
     let run = 0, longest = 0; for (let i = 0; i < n; i++) { if (v[i] > thr) { run++; if (run > longest) longest = run; } else run = 0; }
-    if (longest < 9) return { kind: 'short', ratio: 0, step: 0 };
+    if (longest < CONN_RUN) return { kind: 'short', ratio: sw / full, step: sw };
+    // Open at the connector: the level right after the launch is already the full open-circuit step.
     let L = null;
     try { L = T.findLaunch(Float64Array.from(raw.t, (x) => x / S.cfg.scale), v, engCfg()).launch; } catch (e) { L = null; }
     if (L == null) { let best = -Infinity; for (let i = 2; i < n - 3; i++) { const d = v[i + 2] - v[i - 1]; if (d > best) { best = d; L = i; } } }
@@ -184,7 +202,6 @@
     const before = T.median(Float64Array.from(v.slice(Math.max(0, L - 40), L - 4)));
     const after = T.median(Float64Array.from(v.slice(L + 4, L + 9)));
     const ratio = (after - before) / full;
-    if (ratio < 0.2) return { kind: 'short', ratio, step: after - before };
     if (ratio > 0.85) return { kind: 'open', ratio, step: after - before };
     return null;
   }
@@ -192,29 +209,33 @@
     const pct = Math.round(c.ratio * 100) + '% of the open-circuit step';
     return c.kind === 'short'
       ? '<div><h3><span class="badge short">Short circuit</span>at the connector</h3><p>The pulse is cancelled right at the board, within about 0.4 m. Either the leads are touching each other or ground, or the circuit is shorted very close to the test point. (' + pct + '.)</p></div>'
-      : '<div><h3><span class="badge open">No cable detected</span>open at the connector</h3><p>The board sees an open right at the connector, so nothing is connected. Check that the wires are in the lever connector with the levers pushed down, and that the clip leads are on the circuit. (' + pct + '.)</p></div>';
+      : '<div><h3><span class="badge open">No cable detected</span>open at the connector</h3><p><b>Is the measure button held?</b> On the final board the probe goes through a 10 k&Omega; pre-charge resistor until the measure button is pressed, so a capture without the button always reads like this, even with a harness clamped on. Hold the button and capture again. If it still says this, nothing is connected: check that the wires are in the lever connector with the levers pushed down, and that the clip leads are on the circuit. (' + pct + '.)</p></div>';
   }
+  const connToast = (c) => (c.kind === 'short' ? 'Short at the connector' : 'No cable detected. Is the measure button held?');
 
   function analyze(fresh) {
     if (!S.raw || !S.net) return;
     if (!S.live) $('devErr').textContent = '';
+    S.lastErr = '';
     try {
       const conn = connectorState(S.raw);
+      // Saturation (to-do #1): only for board captures, where full scale is known. Not reported with a connector short/open.
+      const sat = S.raw.board && !conn ? D.railSamples(S.raw.v, S.cfg.vref, S.cfg.bits) : 0;
       let R;
       try { R = runAnalysis(S.raw); } catch (e) { if (!conn) throw e; R = null; }
       if (!R) {                                           // D2: nothing analyzable, but we know why: say so instead of an error
-        S.result = { conn, rows: [], when: new Date() };
+        S.result = { conn, rows: [], when: new Date(), sat: 0 };
         const v = $('verdict'); v.className = 'verdict'; v.innerHTML = connHtml(conn); $('tableWrap').innerHTML = '';
-        setCapturing(false); if (fresh) toast(conn.kind === 'short' ? 'Short at the connector' : 'No cable detected');
+        setCapturing(false); if (fresh) toast(connToast(conn));
         if (S.calPending) { S.calPending = false; $('calOut').textContent = 'Nothing usable is connected, so there is nothing to calibrate on.'; }
         return;
       }
-      R.conn = conn; R.rows = makeRows(R); R.when = new Date(); S.result = R;
+      R.conn = conn; R.sat = sat >= SAT_MIN ? sat : 0; R.rows = makeRows(R); R.when = new Date(); S.result = R;
       renderAll(); setCapturing(false);
-      if (fresh) { const f = R.rows.filter((r) => r.kind !== 'eol' && r.kind !== 'feat'); toast(conn ? (conn.kind === 'short' ? 'Short at the connector' : 'No cable detected') : f.length ? 'Fault found at ' + mft(f[0].reflection.distance, 2) + '' : 'No fault found'); pushHistory(); }
+      if (fresh) { const f = R.rows.filter((r) => r.kind !== 'eol' && r.kind !== 'feat'); toast(conn ? connToast(conn) : R.sat ? 'Input saturated: result not valid' : f.length ? 'Fault found at ' + mft(f[0].reflection.distance, 2) + '' : 'No fault found'); pushHistory(); }
       if (S.calPending) { S.calPending = false; doCal(); }
     } catch (e) {
-      $('devErr').textContent = e.message; setCapturing(false);
+      $('devErr').textContent = e.message; S.lastErr = e.message; setCapturing(false);
       if (S.calPending) { S.calPending = false; $('calOut').textContent = 'The capture could not be analyzed: ' + e.message; }
     }
   }
@@ -271,6 +292,7 @@
       const L = R.cableM;
       v.insertAdjacentHTML('afterbegin', '<p class="cablelen">' + (L ? (R.cableWarn ? '<b>Length uncertain.</b> First full open at ' + L.toFixed(2) + ' m (' + (L / 0.3048).toFixed(1) + ' ft). ' + esc(R.cableWarn) : 'Measured cable length: <b>' + L.toFixed(2) + ' m (' + (L / 0.3048).toFixed(1) + ' ft)</b>. Accurate only if the velocity factor (' + S.cfg.vp + ') is right for this cable.') : R.cableShortM ? 'The pulse is stopped by a dead short at ' + mft(R.cableShortM, 2) + ', so the length of the cable beyond it cannot be measured.' : 'No clear far end found, so the cable length could not be measured.') + '</p>');
     }
+    if (R.sat) v.insertAdjacentHTML('afterbegin', '<p class="cablelen satwarn"><b>Input saturated: result not valid.</b> ' + R.sat + ' samples are at the top of the ADC range, so the signal was cut off there. The fault type and impedance below are not reliable, and distances may be off. Lower the level into the ADC (GPIO34), or check the probe connection, then capture again.</p>');
   }
   function renderVerdictInner(R, v) {
     const p = primary(R.rows);
@@ -321,12 +343,13 @@
   /* ---------------------------------------------------------------- report */
   function reportObj() {
     const R = S.result, p = primary(R.rows);
-    return { generated: R.when.toISOString(), source: S.label, circuit: S.netName, velocityFactor: S.cfg.vp, timeStretch: S.cfg.scale, referenceUsed: !!S.ref,
+    return { generated: R.when.toISOString(), source: S.label, circuit: S.netName, velocityFactor: S.cfg.vp, timeStretch: S.cfg.scale, referenceUsed: !!S.ref, inputSaturatedSamples: R.sat || 0,
       primaryFault: p ? { type: titleOf(p)[0], distanceM: +p.reflection.distance.toFixed(3), locations: (p.shown || p.candidates).map((c) => ({ segment: c.segment, mmAlong: Math.round(c.intoMm), xyzMm: c.xyz.map(Math.round) })) } : null,
       reflections: R.rows.map((r) => ({ finding: titleOf(r)[0], distanceM: +r.reflection.distance.toFixed(3), roundTripNs: +(r.reflection.t * 1e9).toFixed(2), step: +r.reflection.delta.toFixed(3), impedanceOhm: isFinite(r.reflection.z) ? Math.round(r.reflection.z) : null, locations: r.candidates.map((c) => ({ segment: c.segment, mmAlong: Math.round(c.intoMm), xyzMm: c.xyz.map(Math.round) })) })) };
   }
   function reportText() {
     const o = reportObj(), L = ['TDR fault report', 'Circuit: ' + o.circuit, 'Source: ' + (o.source || 'n/a'), 'Velocity factor: ' + o.velocityFactor, ''];
+    if (o.inputSaturatedSamples) L.push('WARNING: input saturated (' + o.inputSaturatedSamples + ' samples at full scale). Result not valid.', '');
     if (o.primaryFault) { const f = o.primaryFault; L.push('Fault: ' + f.type + ' at ' + mft(f.distanceM, 3) + ' from the test point'); f.locations.forEach((l) => L.push('  ' + l.segment + ', ' + l.mmAlong + ' mm along, XYZ ' + l.xyzMm.join(', ') + ' mm')); } else L.push('No fault found.');
     L.push('', 'All reflections:'); o.reflections.forEach((r, i) => L.push((i + 1) + '. ' + r.finding + ', ' + mft(r.distanceM, 3) + ', step ' + r.step)); return L.join('\n');
   }
@@ -343,7 +366,7 @@
   let histId = 0;
   function pushHistory() {
     const R = S.result; if (!R || !S.raw) return; const p = primary(R.rows);
-    S.hist.unshift({ id: ++histId, when: R.when, label: S.label || 'capture', net: S.netName, raw: { t: S.raw.t, v: S.raw.v }, kind: R.conn ? R.conn.kind : p ? p.kind : 'eol', text: R.conn ? (R.conn.kind === 'short' ? 'Short at the connector' : 'No cable detected') : p ? titleOf(p)[0] + ' at ' + mft(p.reflection.distance, 2) + '' : 'No fault found' });
+    S.hist.unshift({ id: ++histId, when: R.when, label: S.label || 'capture', net: S.netName, raw: { t: S.raw.t, v: S.raw.v, board: S.raw.board }, kind: R.conn ? R.conn.kind : p ? p.kind : 'eol', text: (R.sat ? 'Saturated: ' : '') + (R.conn ? (R.conn.kind === 'short' ? 'Short at the connector' : 'No cable detected') : p ? titleOf(p)[0] + ' at ' + mft(p.reflection.distance, 2) + '' : 'No fault found') });
     if (S.hist.length > 12) { const gone = S.hist.pop(); if (S.cmp === gone) S.cmp = null; }
     renderHist();
   }
@@ -385,7 +408,7 @@
     let plan = ''; try { plan = planImage(); } catch (e) { plan = ''; }
     const locs = (r) => (r.shown || r.candidates).map((c) => esc(where(c)) + ' (X ' + c.xyz.map(Math.round).join(', ') + ' mm)').join('<br>') || 'not on this circuit';
     el.innerHTML = '<h1>TDR fault report</h1><div class="meta">' + esc(R.when.toLocaleString()) + ' &middot; Circuit ' + esc(S.netName) + ' &middot; Source: ' + esc(S.label || 'n/a') + '</div>' +
-      '<h2>Result</h2>' + (p ? '<div class="big">' + esc(titleOf(p)[0]) + ' at ' + mft(p.reflection.distance, 2) + ' from the test point</div><div>' + esc(titleOf(p)[1]) + '</div><div>' + locs(p) + '</div>' + (p.branch && p.branch.segment ? '<div>Branch identified from the missing end echo of ' + esc(p.branch.leaves.join(', ')) + '. Ruled out: ' + esc(p.branch.others.join(', ')) + '.</div>' : '') + '<div>Search &plusmn;' + S.cfg.zone + ' mm along the wire.</div>' : '<div class="big">No fault found</div>') +
+      '<h2>Result</h2>' + (R.sat ? '<div class="big">Input saturated: result not valid (' + R.sat + ' samples at full scale)</div>' : '') + (p ? '<div class="big">' + esc(titleOf(p)[0]) + ' at ' + mft(p.reflection.distance, 2) + ' from the test point</div><div>' + esc(titleOf(p)[1]) + '</div><div>' + locs(p) + '</div>' + (p.branch && p.branch.segment ? '<div>Branch identified from the missing end echo of ' + esc(p.branch.leaves.join(', ')) + '. Ruled out: ' + esc(p.branch.others.join(', ')) + '.</div>' : '') + '<div>Search &plusmn;' + S.cfg.zone + ' mm along the wire.</div>' : '<div class="big">No fault found</div>') +
       (scope ? '<h2>Reflection trace</h2><img src="' + scope + '" alt="Reflection trace">' : '') +
       (plan ? '<h2>Location on the circuit (top view)</h2><img src="' + plan + '" alt="Top view of the circuit with the fault marked">' : '') +
       '<h2>All reflections</h2><table><tr><th>#</th><th>Finding</th><th>Distance</th><th>Round trip</th><th>Step</th><th>Impedance</th><th>Location</th></tr>' +
@@ -411,8 +434,9 @@
   /* ---------------------------------------------------------------- device */
   let liveT = 0;
   const sweepSerial = () => !!S.dev && S.dev.type === 'serial' && S.cfg.proto === 'sweep';
-  const sweepOpts = () => ({ avg: S.cfg.avg, bits: S.cfg.bits, vref: S.cfg.vref, interval: S.cfg.interval * 1e-6 });
-  function liveBtn() { const b = $('btnLive'); if (!b) return; b.textContent = S.live ? 'Stop live view' : 'Start live view'; b.classList.toggle('live', S.live); $('btnCapture').disabled = S.live; if (S.dev) $('devSub').textContent = S.live ? 'Live view is running. The trace and the result update continuously.' : (S.dev.type === 'virtual' ? 'Simulated board. Choose a fault, then capture.' : 'Ready. Press Capture to take a measurement.'); }
+  const sweepOpts = () => ({ avg: S.cfg.avg, bits: S.cfg.bits, vref: S.cfg.vref, interval: S.cfg.interval * 1e-6, lockIdx: S.cfg.launchIdx != null ? S.cfg.launchIdx : null });
+  const readyText = (d) => (d.type === 'virtual' ? 'Simulated board. Choose a fault, then capture.' : 'Ready. Hold the measure button, then press Capture.');
+  function liveBtn() { const b = $('btnLive'); if (!b) return; b.textContent = S.live ? 'Stop live view' : 'Start live view'; b.classList.toggle('live', S.live); $('btnCapture').disabled = S.live; if (S.dev) $('devSub').textContent = S.live ? (S.dev.type === 'serial' ? 'Live view is running. Keep holding the measure button.' : 'Live view is running. The trace and the result update continuously.') : readyText(S.dev); }
   async function toggleLive() {
     if (!S.dev) return; if (S.live) return stopLive();
     S.live = true; $('devErr').textContent = ''; liveBtn(); log('Live view started');
@@ -422,7 +446,7 @@
   async function stopLive() {
     const was = S.live; S.live = false; clearTimeout(liveT); liveBtn(); setCapturing(false);
     if (S.dev && S.dev.type === 'serial' && S.dev.obj.stopLive) await S.dev.obj.stopLive();
-    if (was) { log('Live view stopped'); if (S.result) pushHistory(); }
+    if (was) { log('Live view stopped'); if (S.result) { pushHistory(); toBoard(screenLines()); } }   // the board's screen shows the last live result
   }
   function setRef(raw, name) {
     S.ref = raw ? { t: raw.t, v: raw.v, name } : null;
@@ -431,19 +455,50 @@
     analyze(); toast(S.ref ? 'Reference set' : 'Reference removed');
   }
 
+  /* ---------------------------------------------------------------- launch lock (Build 12, final board) */
+  function lockState() {
+    const b = $('btnLock'), st = $('lockState'); if (!b) return; const on = S.cfg.launchIdx != null;
+    b.textContent = on ? 'Unlock launch' : 'Lock launch (cable open)';
+    st.textContent = on ? 'Launch locked at sample ' + S.cfg.launchIdx + '. Shorts and resistive faults read correctly.' : 'Not locked. Capture with the far end OPEN, then press Lock. Needed for shorts on the final board.';
+  }
+  function toggleLock() {
+    if (S.cfg.launchIdx != null) { S.cfg.launchIdx = null; save(); lockState(); log('Launch unlocked'); return; }
+    const L = S.dev && S.dev.obj && S.dev.obj.lastLaunch;
+    if (!L) { $('devErr').textContent = 'Capture first, with the far end of the cable open, then press Lock.'; return; }
+    if (S.result && S.result.conn && S.result.conn.kind === 'short') { $('devErr').textContent = 'The last capture looks shorted. Open the far end of the cable, capture again, then lock.'; return; }
+    S.cfg.launchIdx = L.idx; save(); lockState(); $('devErr').textContent = ''; log('Launch locked at sample ' + L.idx);
+  }
+
+  /* ---------------------------------------------------------------- board screen (final board OLED, 'R' command) */
+  const SCREEN_ERR = ['No result', 'ERROR', 'See laptop'];
+  /** The result as the board's screen shows it: [small label, big middle (10 characters), small note]. */
+  function screenLines() {
+    const R = S.result;
+    if (S.lastErr || !R) return SCREEN_ERR;
+    if (R.conn) return R.conn.kind === 'short' ? ['Short circuit', 'Connector', 'At the board end'] : ['No cable detected', 'No cable', 'Hold measure button'];
+    if (R.sat) return ['WARNING', 'Saturated', 'Result not valid'];          // D4
+    const p = primary(R.rows), m = (d) => d.toFixed(2) + ' m', ft = (d) => (d / 0.3048).toFixed(1) + ' ft';
+    if (p) return [titleOf(p)[0], m(p.reflection.distance), ft(p.reflection.distance)];
+    if (S.netName === BENCH && R.cableM) return ['Cable length', m(R.cableM), ft(R.cableM)];
+    return ['No fault found', 'OK', S.netName || ''];
+  }
+  /** D1: after a capture finishes (not on every live view frame), put the result on the board's screen. */
+  function toBoard(lines) { if (sweepSerial() && S.dev.obj.showResult) S.dev.obj.showResult(lines); }
+
   function setDevice(dev) {
-    S.dev = dev; const on = !!dev;
+    S.dev = dev; const on = !!dev, serial = on && dev.type === 'serial';
     $('devState').classList.toggle('on', on); $('chipDev').classList.toggle('on', on);
     $('devName').textContent = on ? dev.name : 'Not connected';
-    $('devSub').textContent = on ? (dev.type === 'virtual' ? 'Simulated board. Choose a fault, then capture.' : 'Ready. Press Capture to take a measurement.') : 'Connect the TDR board or load a scope file.';
+    $('devSub').textContent = on ? readyText(dev) : 'Connect the TDR board or load a scope file.';
     $('chipDev').lastElementChild.textContent = on ? dev.name : 'No device';
     $('btnConnect').hidden = on; $('btnVirtual').hidden = on; $('btnCapture').hidden = !on; $('btnDisconnect').hidden = !on; if ($('btnLive')) $('btnLive').hidden = !on; liveBtn(); refreshBranches(); $('virtBox').hidden = !(on && dev.type === 'virtual');
+    if ($('lockBox')) $('lockBox').hidden = !serial; if ($('measSteps')) $('measSteps').hidden = !serial; lockState();
   }
   function setCapturing(b, n) { const btn = $('btnCapture'); if (S.live) { btn.disabled = true; btn.textContent = 'Capture'; return; } btn.disabled = !!b; btn.textContent = b ? 'Receiving' + (n ? ' ' + n.toLocaleString() + ' samples' : '') + '...' : 'Capture'; }
   async function connectSerial() {
     $('devErr').textContent = '';
     if (!D.serialSupported()) { $('devErr').textContent = 'This browser cannot open USB serial ports. Use Chrome or Edge, or open a scope CSV.'; return; }
-    const obj = new D.SerialDevice({ onCapture: (t) => { ingest(t, obj.name, S.cfg.proto === 'sweep'); renderStats(); }, onProgress: (n) => setCapturing(true, n), onError: (m) => { $('devErr').textContent = m; setCapturing(false); log(m, 'bad'); if (S.calPending) { S.calPending = false; $('calOut').textContent = m; } }, onWarning: (m) => { $('devErr').textContent = m; log(m, 'warn'); }, onInfo: (m) => log(m), onLog: (l) => log('Board: ' + l, /^ERR/i.test(l) ? 'bad' : /^WARN/i.test(l) ? 'warn' : ''), onClosed: () => { if (S.dev && S.dev.obj === obj) { S.live = false; setDevice(null); log('The port closed (unplugged?)', 'bad'); } } });
+    const obj = new D.SerialDevice({ onCapture: (t) => { ingest(t, obj.name, S.cfg.proto === 'sweep'); renderStats(); if (!S.live) toBoard(screenLines()); }, onProgress: (n) => setCapturing(true, n), onError: (m) => { $('devErr').textContent = m; setCapturing(false); log(m, 'bad'); toBoard(SCREEN_ERR); if (S.calPending) { S.calPending = false; $('calOut').textContent = m; } }, onWarning: (m) => { $('devErr').textContent = m; log(m, 'warn'); }, onInfo: (m) => log(m), onLog: (l) => log('Board: ' + l, /^ERR/i.test(l) ? 'bad' : /^WARN/i.test(l) ? 'warn' : ''), onClosed: () => { if (S.dev && S.dev.obj === obj) { S.live = false; setDevice(null); log('The port closed (unplugged?)', 'bad'); } } });
     try { await obj.connect(S.cfg.baud, S.cfg.proto); setDevice({ type: 'serial', name: obj.name, obj }); log('Connected to ' + obj.name + ' at ' + S.cfg.baud + ' baud'); }
     catch (e) { $('devErr').textContent = e && e.name === 'NotFoundError' ? 'No device was selected.' : (e.message || String(e)); if (!(e && e.name === 'NotFoundError')) log($('devErr').textContent, 'bad'); }
   }
@@ -538,14 +593,18 @@
     $('btnHarnessFile').onclick = () => $('fileHarness').click();
     $('fileHarness').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; $('harnessText').value = await f.text(); applyHarness(); e.target.value = ''; };
     $('btnHarnessApply').onclick = applyHarness;
-    $('btnHarnessReset').onclick = () => { try { setHarness(SAMPLE); store.set('harness', null); $('harnessErr').textContent = ''; toast('Example harness restored'); } catch (e) { $('harnessErr').textContent = e.message; } };
+    $('btnHarnessReset').onclick = () => { try { setHarness(SAMPLE); store.set('harness', null); if (viewer && !S.meshName) usePlaceholder(); $('harnessErr').textContent = ''; toast('Example harness restored'); } catch (e) { $('harnessErr').textContent = e.message; } };
     $('btnMesh').onclick = () => $('fileMesh').click();
     $('fileMesh').onchange = async (e) => {
       const f = e.target.files[0]; if (!f) return;
       try { const tri = TDRCar.parseSTL(await f.arrayBuffer()); setMesh(tri, f.name); toast('Loaded ' + f.name); } catch (er) { $('meshInfo').textContent = er.message; }
       e.target.value = '';
     };
-    $('btnMeshReset').onclick = () => setMesh(TDRCar.placeholder(), null);
+    $('btnMeshReset').onclick = usePlaceholder;
+    if ($('oVeh')) {
+      $('oVeh').innerHTML = TDRCar.kinds().map((k) => '<option value="' + k.id + '">' + k.name + '</option>').join(''); $('oVeh').value = S.cfg.vehicle;
+      $('oVeh').addEventListener('change', (e) => { S.cfg.vehicle = e.target.value; save(); usePlaceholder(); if (viewer) viewer.frame('car'); });
+    }
     $('btnMeshNone').onclick = () => { if (viewer) viewer.setMesh(null); $('meshInfo').textContent = 'Vehicle body hidden.'; $('meshNote').textContent = ''; };
   }
   function renderWires(pick) {
@@ -568,15 +627,23 @@
   }
   function applyHarness() {
     const err = $('harnessErr'); err.textContent = '';
-    try { const h = JSON.parse($('harnessText').value); setHarness(h, true); store.set('harness', h); toast('Harness applied'); }
+    try { const h = JSON.parse($('harnessText').value); setHarness(h, true); store.set('harness', h); if (viewer && !S.meshName) usePlaceholder(); toast('Harness applied'); }
     catch (e) { err.textContent = e instanceof SyntaxError ? 'The text is not valid JSON: ' + e.message : e.message; }
   }
   function setMesh(tri, name) {
-    if (!viewer) return; viewer.setMesh(tri, TDRCar.bounds(tri));
-    const n = (tri.length / 9).toLocaleString();
-    $('meshInfo').textContent = name ? name + ': ' + n + ' triangles.' : 'Placeholder body (not to scale for any real vehicle).';
-    $('meshNote').textContent = name ? '' : 'Showing a placeholder body. Load the vehicle STL in Setup.';
+    if (!viewer) return; viewer.setMesh(tri, TDRCar.bounds(tri)); S.meshName = name;
+    const n = (tri.length / 9).toLocaleString(), vn = (TDRCar.kinds().find((k) => k.id === S.cfg.vehicle) || {}).name || 'vehicle';
+    $('meshInfo').textContent = name ? name + ': ' + n + ' triangles.' : 'Placeholder ' + vn.toLowerCase() + ' body (sized to fit the wiring, not to scale for a real vehicle).';
+    $('meshNote').textContent = name ? '' : 'Showing a placeholder ' + vn.toLowerCase() + '. Load the vehicle STL in Setup for the real body.';
   }
+  /** Bounding box of every wire in the harness (the bench cable is drawn to fit, so it is left out). */
+  function harnessBounds() {
+    const mn = [1e30, 1e30, 1e30], mx = [-1e30, -1e30, -1e30], add = (p) => { for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], +p[k]); mx[k] = Math.max(mx[k], +p[k]); } };
+    const h = S.harness || {}; for (const net in h.nets || {}) { if (net === BENCH) continue; for (const s of h.nets[net].segments || []) { [s.from, s.to].forEach((n) => h.nodes[n] && add(h.nodes[n])); (s.via || []).forEach(add); } }
+    return mn[0] < 1e30 ? { mn, mx } : null;
+  }
+  /** Show the placeholder body for the chosen vehicle type, unless an STL is loaded. */
+  function usePlaceholder() { setMesh(TDRCar.placeholder(S.cfg.vehicle, harnessBounds()), null); }
 
   /* ---------------------------------------------------------------- demo hooks */
   const ctx = {
@@ -614,11 +681,15 @@
       try { viewer = TDRViewer.create($('gl'), $('lbls')); } catch (e) { viewer = null; }
       if (!viewer) { $('locator').insertAdjacentHTML('afterbegin', '<p class="hint" style="padding:24px">The 3D view needs WebGL2. Use a current Chrome, Edge or Firefox with hardware acceleration on.</p>'); }
     });
-    step('harness', () => { const h = store.get('harness', null); try { setHarness(h || SAMPLE); } catch (e) { setHarness(SAMPLE); } if (viewer) setMesh(TDRCar.placeholder(), null); });
+    step('harness', () => { const h = store.get('harness', null); try { setHarness(h || SAMPLE); } catch (e) { setHarness(SAMPLE); } if (viewer) usePlaceholder(); });
     step('settings', () => { syncInputs(); bindSetup(); });
     step('device controls', () => {
       $('btnConnect').onclick = connectSerial; $('btnVirtual').onclick = connectVirtual; $('btnDisconnect').onclick = disconnect; $('btnCapture').onclick = capture;
       $('btnLive').onclick = toggleLive;
+      if ($('btnLock')) $('btnLock').onclick = toggleLock;
+      lockState();
+      // closing or reloading the page: tell the board to stop sweeping (its heartbeat timeout would stop it ~2 s later anyway)
+      window.addEventListener('pagehide', () => { if (S.dev && S.dev.type === 'serial' && S.dev.obj.bye) S.dev.obj.bye(); });
       $('btnFirstRun').onclick = () => { if (!S.dev) connectVirtual(); capture(); };
       $('vDist').oninput = (e) => { $('vDistVal').textContent = (+e.target.value).toFixed(2); };
       $('btnCsv').onclick = () => $('fileCsv').click(); $('btnRef').onclick = () => $('fileRef').click();

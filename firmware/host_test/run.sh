@@ -23,3 +23,10 @@ for v in 3 2; do
   g++ $INC -DESP_ARDUINO_VERSION_MAJOR=$v -fsyntax-only -x c++ $SRC/main.cpp || fail "main.cpp for Arduino-ESP32 $v.x"
   echo "main.cpp compiles for Arduino-ESP32 $v.x"
 done
+# Only one sketch file may be in src/: PlatformIO (and the Arduino IDE) build every .cpp and .ino there, so a second copy
+# of setup()/loop() (like the old src.ino) stops the link with "multiple definition" errors.
+[ "$(ls $SRC/*.ino 2>/dev/null | wc -l)" -eq 0 ] || fail "remove the .ino file from firmware/src: main.cpp is the sketch"
+# Build 12: the board screen and the commands from the app (S, I, H, V, R), running main.cpp's own setup() and loop()
+g++ $INC host_ui.cpp -o /tmp/tdr_ui || fail "compiling host_ui.cpp"
+for s in normal noscreen oled3d noclock nolock; do /tmp/tdr_ui $s > /dev/null || fail "screen and commands ($s)"; done
+node ui_feed.js /tmp/tdr_ui || fail "web app result lines on the board screen"

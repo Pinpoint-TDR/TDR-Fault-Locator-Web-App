@@ -81,7 +81,7 @@ precision mediump float;uniform vec4 col;out vec4 o;void main(){o=col;}`);
       available: true,
       setNet(net) {
         S.net = net; const pts = []; net.segments.forEach((s) => s.pts.forEach((p) => pts.push(p))); S.wb = bounds(pts);
-        S.wireR = Math.max(3, S.wb.e * .0034); S.nodes = []; const seen = {};
+        S.wireR = Math.min(14, Math.max(3, S.wb.e * .0034)); S.nodes = []; const seen = {};   // radius capped: a long cable must not become a fat tube
         net.segments.forEach((s) => { [[s.a, s.pts[0]], [s.b, s.pts[s.pts.length - 1]]].forEach(([n, p]) => { if (!seen[n]) { seen[n] = 1; S.nodes.push({ name: n, xyz: p }); } }); });
         S.faults = []; rebuildWires(); rebuildGrid(); api.frame('wiring');
       },

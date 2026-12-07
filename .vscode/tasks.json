@@ -14,7 +14,7 @@
       "label": "Run web app tests",
       "detail": "Needs Node.js. Checks the TDR maths and the board protocol.",
       "type": "shell",
-      "command": "node test/tdr.test.js && node test/device.test.js",
+      "command": "node test/tdr.test.js && node test/device.test.js && node test/launch_lock.test.js && node test/screen.test.js",
       "group": "test",
       "problemMatcher": []
     }

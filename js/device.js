@@ -121,8 +121,15 @@
    *  halves (it climbs from about 0% to 18% of the swing before the next launch, measured 19 Nov). Thresholds must stay above
    *  that, but below the launch step when an open circuit right after it doubles the level. So the low stretch is found on a lightly
    *  smoothed copy with hysteresis (in below 25%, out above 33% of the swing), and the result is then snapped to the
-   *  steepest rise next to that crossing. -> {idx (first sample after the rise), lo, hi} or null for a flat sweep. */
-  function sweepLaunch(v, minSwing) {
+   *  steepest rise next to that crossing. -> {idx (first sample after the rise), lo, hi} or null for a flat sweep.
+   *  lockIdx (optional, Build 12): the launch index saved with "Lock launch". When given, the launch is taken from there
+   *  instead of from the levels (see lockedLaunch). */
+  function sweepLaunch(v, minSwing, lockIdx) {
+    if (lockIdx != null && isFinite(lockIdx)) {
+      const Lk = lockedLaunch(v, minSwing, lockIdx); if (Lk) return Lk;
+      // no rise at the locked spot (short right at the connector, or a stale lock): fall back to the automatic finder below
+    }
+    const E = edgeLaunch(v, minSwing); if (E) return E;
     const n = v.length, sm = new Float64Array(n);
     for (let i = 0; i < n; i++) { let t = 0; for (let k = -2; k <= 2; k++) t += v[(i + k + n) % n]; sm[i] = t / 5; }
     const srt = Float64Array.from(sm).sort(), lo = srt[Math.floor(n * 0.02)], hi = srt[Math.floor(n * 0.98)], sw = hi - lo;
@@ -147,15 +154,79 @@
     return { idx, lo, hi };
   }
 
+  /** Build 12b automatic launch finder, by edges instead of levels. Every reflection comes back within the cable's round
+   *  trip, after which the trace is flat until the pulse's falling edge half a period later. So of the big rising edges in
+   *  the sweep, the launch is the one after which the trace goes quiet SOONEST.
+   *  Why: on the final board the DC-block caps C28/C29 put the average at mid-scale. With a short at d the sweep is then a
+   *  spike up at the launch, a spike down half a period later, and between them the baseline in the middle, so "the edge
+   *  that starts the longest high stretch" (the level finder below) took the recovery from the down-spike, and every short
+   *  read as "short at the connector". That wrong edge is followed by a big edge late in its half-period (the real launch
+   *  coming round again), so this test rejects it. Works the same on the proof-of-concept board (no caps).
+   *  -> {idx (first sample after the rise), lo, hi, auto: true} or null (then the level finder is used). */
+  function edgeLaunch(v, minSwing) {
+    const n = v.length; if (n < 200) return null;
+    const at = (i) => v[((i % n) + n) % n], sm = new Float64Array(n);
+    for (let i = 0; i < n; i++) sm[i] = (at(i - 1) + at(i) + at(i + 1)) / 3;   // light smoothing: a short at 1 m is a 10-sample spike
+    const srt = Float64Array.from(sm).sort(), lo = srt[Math.floor(n * 0.005)], hi = srt[Math.floor(n * 0.995)];
+    if (!(hi - lo > (minSwing || 0))) return null;
+    const d = new Float64Array(n); let dmax = 0;
+    for (let i = 0; i < n; i++) { d[i] = sm[(i + 1) % n] - sm[(i - 2 + n) % n]; if (d[i] > dmax) dmax = d[i]; }
+    if (!(dmax > 0)) return null;
+    const half = n >> 1, guard = 15, cands = [];
+    for (let i = 0; i < n; i++) {                                  // big rises: local maxima of the slope, at least 35% of the biggest
+      if (d[i] < 0.35 * dmax) continue; let peak = true;
+      for (let j = -4; j <= 4 && peak; j++) if (j && (d[((i + j) % n + n) % n] > d[i] || (d[((i + j) % n + n) % n] === d[i] && j < 0))) peak = false;
+      if (peak) cands.push(i);
+    }
+    if (!cands.length) return null;
+    let best = null, bestQuiet = Infinity;
+    for (const c of cands) {
+      let last = 0;                                                // the last big edge (either way) before the falling edge
+      for (let j = 6; j < half - guard; j++) if (Math.abs(d[(c + j) % n]) >= 0.25 * dmax) last = j;
+      if (last < bestQuiet || (last === bestQuiet && d[c] > d[best])) { bestQuiet = last; best = c; }
+    }
+    let idx = best, s = -Infinity;
+    for (let j = -4; j <= 4; j++) { const i = ((best + j) % n + n) % n, sl = v[i] - v[(i - 1 + n) % n]; if (sl > s) { s = sl; idx = i; } }
+    return { idx, lo, hi, auto: true };
+  }
+
+  /** Launch lock (final board). On the final board the DC-block caps C28/C29 charge to the 1.65 V average when the cable is
+   *  shorted (or low resistance), so the baseline sits at mid-scale and the level-based finder above grabs the recovery after
+   *  the falling-edge dip instead of the launch. But the launch is at the same sample index in every sweep: sample 0 is
+   *  started by the GPIO27 sync, which comes from the same clock board as the pulse. So once that index has been saved from a
+   *  capture with the far end OPEN, use it: snap to the steepest rise within LOCK_WIN samples of it.
+   *  -> {idx (first sample after the rise, like sweepLaunch), lo, hi, locked: true}, or null when nothing rises there
+   *  (a short right at the connector, or a stale lock). */
+  const LOCK_WIN = 4;
+  function lockedLaunch(v, minSwing, lockIdx) {
+    const n = v.length, k0 = ((Math.round(lockIdx) % n) + n) % n, at = (i) => v[((i % n) + n) % n];
+    const srt = Float64Array.from(v).sort(), lo = srt[Math.floor(n * 0.02)], hi = srt[Math.floor(n * 0.98)];
+    if (!(hi - lo > (minSwing || 0))) return null;
+    let i0 = k0, d = -Infinity;
+    for (let j = -LOCK_WIN; j <= LOCK_WIN; j++) { const i = k0 + j, sl = at(i + 1) - at(i - 2); if (sl > d) { d = sl; i0 = i; } }
+    if (!(d > 0.1 * (hi - lo))) return null;   // nothing rising at the locked spot
+    // On a fast edge that 3-sample slope is the same at 2-3 neighbouring samples, so noise picks any of them and the sweeps of
+    // one capture end up averaged a sample (10 cm) apart. Take the first sample at or above half-way up the rise instead, which
+    // is also what the automatic finder returns.
+    const mid = 0.5 * (at(i0 - 2) + at(i0 + 1));
+    let idx = i0 + 1; for (let i = i0 - 1; i <= i0 + 1; i++) if (at(i) >= mid) { idx = i; break; }
+    // A launch stays up. A blip that is gone again within 3 samples (a short right at the connector) is not one.
+    const med = (a, b) => { const s = []; for (let i = a; i <= b; i++) s.push(at(i)); s.sort((x, y) => x - y); return s[s.length >> 1]; };
+    if (!(med(idx + 1, idx + 3) - med(idx - 10, idx - 3) > 0.5 * d)) return null;
+    return { idx: ((idx % n) + n) % n, lo, hi, locked: true };
+  }
+
   /** A1: compare one raw sweep with the reference sweep of this capture and rotate it so its launch edge lands on the
    *  reference's launch index. Rejected when the launch moved more than maxShift samples, or the baseline or step size
    *  jumped by more than tol of the step. -> {ok, sweep, shift, reason, launch} */
   function alignSweep(samples, ref, o) {
     o = Object.assign({ maxShift: 2, tol: 0.15 }, o || {});
-    const L = sweepLaunch(samples, 20);                    // 20 counts: ignore a sweep with no pulse in it
+    const L = sweepLaunch(samples, 20, o.lockIdx);         // 20 counts: ignore a sweep with no pulse in it
     if (!L) return { ok: false, reason: 'no launch edge' };
-    const n = samples.length, base = median16(samples, L.idx, -Math.min(200, Math.floor(n / 4)), -10), top = median16(samples, L.idx, 10, Math.min(200, Math.floor(n / 4)));
-    const launch = { idx: L.idx, base, step: top - base };
+    const n = samples.length, base = median16(samples, L.idx, -Math.min(200, Math.floor(n / 4)), -10);
+    // Locked: measure the step on the incident only (3-8 samples after the edge), so a short or open close by can't change it.
+    const top = L.locked ? median16(samples, L.idx, 3, 9) : median16(samples, L.idx, 10, Math.min(200, Math.floor(n / 4)));
+    const launch = { idx: L.idx, base, step: top - base, locked: !!L.locked, lockMiss: o.lockIdx != null && isFinite(o.lockIdx) && !L.locked };
     if (!ref) return { ok: true, sweep: samples, shift: 0, launch };
     let shift = L.idx - ref.idx; if (shift > n / 2) shift -= n; if (shift < -n / 2) shift += n;
     if (Math.abs(shift) > o.maxShift) return { ok: false, shift, reason: 'launch moved ' + shift + ' samples', launch };
@@ -183,7 +254,7 @@
     const n = sweeps[0].length, full = Math.pow(2, o.bits) - 1;
     let v = new Float64Array(n);
     for (let i = 0; i < n; i++) { let a = 0; for (const s of sweeps) a += s[i]; v[i] = a / sweeps.length / full * o.vref; }
-    const L = o.rotate !== false ? sweepLaunch(v, 0.05) : null;
+    const L = o.rotate !== false ? sweepLaunch(v, 0.05, o.lockIdx) : null;
     if (L) {
       const bestEnd = L.idx;
       {
@@ -226,10 +297,14 @@
         if (e && e.name === 'NetworkError') throw new Error('The port could not be opened. Close anything else using it (Arduino serial monitor, PuTTY, another browser tab), unplug and replug the board, then try again.');
         throw e;
       }
-      this.port = port; this._stop = false; this.errors = 0; this.want = 0; this.lastId = null; this.parser.reset(); openDevices.add(this);
+      this.port = port; this._stop = false; this.errors = 0; this.want = 0; this.lastId = null; this.fw = 0; this.parser.reset(); openDevices.add(this);
       const info = port.getInfo ? port.getInfo() : {};
       this.name = info.usbVendorId ? 'USB device ' + info.usbVendorId.toString(16).padStart(4, '0') + ':' + (info.usbProductId || 0).toString(16).padStart(4, '0') : 'Serial device';
       this._loopDone = this._loop();
+      // Heartbeat ('H' every 500 ms, binary firmware only). Once the board has heard one, it stops sweeping and shows
+      // "No laptop" on its screen if it hears nothing from the app for about 2 s.
+      clearInterval(this.beatT); this.lastBeat = 0; this.lastAsk = 0;
+      if (this.mode === 'sweep') { this._beat(); this.beatT = setInterval(() => this._beat(), SerialDevice.BEAT_MS); }
     }
     /** Read until stopped. Non-fatal errors (framing, parity, overrun: typical of a wrong baud rate) do not end the connection. */
     async _loop() {
@@ -239,7 +314,7 @@
         try {
           for (;;) {
             const { value, done } = await this.reader.read(); if (done) break;
-            if (this.mode === 'sweep') this.parser.push(value);
+            if (this.mode === 'sweep') { this.parser.push(value); this._beat(); }   // also beat on incoming data: timers in a background tab can be slowed down
             else { tail += dec.decode(value, { stream: true }); const parts = tail.split(/\r?\n/); tail = parts.pop(); parts.forEach((l) => this.asm.push(l)); }
           }
         } catch (e) {
@@ -255,14 +330,38 @@
       }
     }
     async _release() {
+      clearInterval(this.beatT);
       const p = this.port; this.port = null; openDevices.delete(this);
       try { if (p) await p.close(); } catch (e) { /* already closed */ }
     }
-    async _send(text) {
-      if (!this.port || !this.port.writable) throw new Error('The port is not open.');
-      const w = this.port.writable.getWriter(); try { await w.write(new TextEncoder().encode(text)); } finally { w.releaseLock(); }
+    /** Writes go one after another: the heartbeat, the 'S' retries and the 'R' result can come at the same moment, and a
+     *  second getWriter() while one is still writing would throw and lose that command. */
+    _send(text) {
+      const go = async () => {
+        if (!this.port || !this.port.writable) throw new Error('The port is not open.');
+        const w = this.port.writable.getWriter(); try { await w.write(new TextEncoder().encode(text)); } finally { w.releaseLock(); }
+      };
+      const p = (this._tx || Promise.resolve()).then(go, go);
+      this._tx = p.catch(() => {});
+      return p;
     }
+    _beat() {
+      if (this.mode !== 'sweep' || !this.port || !this.port.writable || Date.now() - (this.lastBeat || 0) < SerialDevice.BEAT_MS - 50) return;
+      this.lastBeat = Date.now(); this._send('H').catch(() => {});
+      // Ask which firmware this is ('V' -> "INFO: FW=12"), until it answers. Firmware before build 12 ignores 'V' and 'H'.
+      if (!this.fw && Date.now() - (this.lastAsk || 0) >= 2000) { this.lastAsk = Date.now(); this._send('V').catch(() => {}); }
+    }
+    /** Show a result on the board's screen (final board): lines = [small label, big middle, small note].
+     *  Only to firmware build 12 or later: older firmware reads every byte as a command, so the 'S' in "Short circuit"
+     *  would start it sweeping. */
+    showResult(lines) {
+      if (this.mode !== 'sweep' || !this.port || !this.port.writable || !(this.fw >= 12)) return Promise.resolve();
+      return this._send(resultLine(lines)).catch(() => {});
+    }
+    /** Page is closing: tell the board to stop sweeping (best effort; the heartbeat timeout covers it anyway). */
+    bye() { if (this.port && this.port.writable) this._send('I').catch(() => {}); }
     _onStatus(line) {
+      const fw = /\bFW=(\d+)/.exec(line); if (fw) this.fw = +fw[1];   // firmware build, printed at boot and on 'V'
       // overrun lines are counted in the per-capture summary (A3); logging each one would bury everything else
       if (this.cb.onLog && !/SAMPLER_OVERRUN/.test(line)) this.cb.onLog(line);
       if (/^ERR/i.test(line)) { this._endCapture(); if (this.cb.onError) this.cb.onError('The board reports: ' + line + (/SI5351/.test(line) ? '. The clock chip is not answering on I2C (SDA GPIO21, SCL GPIO22). Check its wiring and power.' : '')); }
@@ -280,13 +379,14 @@
       const was = this.want > 0; this.want = 0; this.sweeps = []; this.live = false; clearTimeout(this.wait); clearInterval(this.kick);
       if (sendIdle && was) this._send('I').catch(() => {});
     }
-    _resetCounts() { this.cnt = { recv: 0, used: 0, dropOverrun: 0, dropAlign: 0, overruns: 0, missed: 0, skippedIds: 0 }; this.refL = null; this.badRun = 0; this.lastReason = ''; }
+    _resetCounts() { this.cnt = { recv: 0, used: 0, dropOverrun: 0, dropAlign: 0, overruns: 0, missed: 0, skippedIds: 0, lockMiss: 0 }; this.refL = null; this.badRun = 0; this.lastReason = ''; }
     /** A3: one line per capture for the board log. */
     _summary() {
       const c = this.cnt; if (!c || !c.recv) return '';
       return 'Used ' + c.used + ' of ' + c.recv + ' sweeps, ' + c.overruns + ' overrun' + (c.overruns === 1 ? '' : 's') + (this.lastIdx != null ? ' (last idx ' + this.lastIdx + ')' : '') +
         (c.dropOverrun ? ', ' + c.dropOverrun + ' dropped for missed ticks' : '') + (c.dropAlign ? ', ' + c.dropAlign + ' dropped for misalignment' + (this.lastReason ? ' (' + this.lastReason + ')' : '') : '') +
-        (c.skippedIds ? ', ' + c.skippedIds + ' sweep IDs never arrived' : '');
+        (c.skippedIds ? ', ' + c.skippedIds + ' sweep IDs never arrived' : '') +
+        (c.lockMiss ? ', ' + c.lockMiss + ' with no edge at the locked launch (automatic used; if this keeps happening with a cable on, unlock and lock again)' : '');
     }
     _info(m) { if (m && this.cb.onInfo) this.cb.onInfo(m); }
     _onSweep(samples, id) {
@@ -298,14 +398,16 @@
       const c = this.cnt; c.recv++; this.tot.recv++;
       if (this.skipNext) { this.skipNext = false; c.dropOverrun++; this.tot.dropped++; return this._checkGiveUp(); }
       // A1: line the sweep up on the launch edge of the first good sweep of this capture
-      const A = alignSweep(samples, this.refL, { maxShift: SerialDevice.MAX_SHIFT });
+      const A = alignSweep(samples, this.refL, { maxShift: SerialDevice.MAX_SHIFT, lockIdx: this.opt ? this.opt.lockIdx : null });
       if (!A.ok) {
         c.dropAlign++; this.tot.dropped++; this.lastReason = A.reason;
         // several rejects in a row in live view: the circuit itself changed (plugged in, wire moved), so start over from this sweep
         if (this.live && ++this.badRun >= 5 && A.launch) { this.refL = A.launch; this.sweeps = [samples]; this.badRun = 0; this._info('Live view: the trace changed, restarting the average'); }
         return this._checkGiveUp();
       }
-      this.badRun = 0; if (!this.refL) this.refL = A.launch;
+      this.badRun = 0; if (!this.refL) this.refL = A.launch; if (A.launch && A.launch.lockMiss) c.lockMiss++;
+      // where this capture's launch is, for the "Lock launch" button (raw sweep index, before rotation)
+      this.lastLaunch = { idx: this.refL.idx, locked: !!this.refL.locked, n: samples.length };
       c.used++; this.tot.used++;
       if (this.live) {                                      // live view: rolling average of the last `want` sweeps, one result per sweep
         this.sweeps.push(A.sweep); while (this.sweeps.length > this.want) this.sweeps.shift();
@@ -377,6 +479,26 @@
   }
   SerialDevice.MAX_MISSED = 2;   // A2: keep a sweep whose overrun warning says it missed at most this many ticks
   SerialDevice.MAX_SHIFT = 2;    // A1: drop a sweep whose launch edge is more than this many samples from the first one
+  SerialDevice.BEAT_MS = 500;    // heartbeat period; the firmware gives up after HOST_TIMEOUT_MS (2000) of silence
+
+  /** The 'R' command for the board's screen (firmware main.cpp):  R:<label>|<big>|<note>\n
+   *  Printable ASCII only (the screen's font), a '|' inside a field becomes '/', and each field is cut to what fits on the
+   *  128 px screen: 21 characters on the small lines, 10 on the big middle line. 57 bytes at most (firmware buffer: 64). */
+  const SCREEN_MAX = [21, 10, 21];
+  function resultLine(lines) {
+    lines = lines || [];
+    return 'R:' + SCREEN_MAX.map((max, i) => String(lines[i] == null ? '' : lines[i]).replace(/[^\x20-\x7e]/g, '').replace(/\|/g, '/').trim().slice(0, max).trim()).join('|') + '\n';
+  }
+
+  /** How many samples of a board capture (volts, as sweepsToText makes them) are at the top of the ADC range, within 4
+   *  counts of full scale. The ESP32 ADC reads 4095 for anything above about 3.1 V (11 dB), so a level up there is squashed
+   *  and the fault type and impedance come out wrong. Only the top is checked: an open roughly doubles the level after the
+   *  launch, so that is where the signal runs out of range (README, known hardware issues). */
+  function railSamples(v, vref, bits) {
+    const full = Math.pow(2, bits || 12) - 1, thr = (vref || 3.3) * (full - 4) / full; let k = 0;
+    for (let i = 0; i < v.length; i++) if (v[i] >= thr) k++;
+    return k;
+  }
 
   /** Streams a synthetic equivalent-time capture through the same line path as real hardware. */
   class VirtualDevice {
@@ -398,6 +520,6 @@
     stop() { clearTimeout(this._h); this.asm.reset(); }
   }
 
-  root.TDRDevice = { parseCapture, LineAssembler, SerialDevice, SweepParser, sweepsToText, sweepLaunch, alignSweep, crc16, VirtualDevice, serialSupported };
+  root.TDRDevice = { parseCapture, LineAssembler, SerialDevice, SweepParser, sweepsToText, sweepLaunch, lockedLaunch, alignSweep, crc16, VirtualDevice, serialSupported, resultLine, railSamples };
   if (typeof module === 'object' && module.exports) module.exports = root.TDRDevice;
 })(typeof window !== 'undefined' ? window : globalThis);

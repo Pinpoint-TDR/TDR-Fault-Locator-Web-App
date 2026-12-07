@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TDR Fault Locator</title>
-<meta name="tdr-build" content="11">
-<link rel="stylesheet" href="css/style.css?v=11">
+<meta name="tdr-build" content="14">
+<link rel="stylesheet" href="css/style.css?v=14">
 <script>
   // Apply the saved theme before first paint to avoid a flash.
   try { var t = localStorage.getItem('tdr.theme'); if (t) document.documentElement.setAttribute('data-theme', t); } catch (e) {}
@@ -56,8 +56,17 @@
                 <button class="btn block" id="btnVirtual">Use virtual device</button>
                 <button class="btn primary block" id="btnCapture" hidden>Capture</button>
                 <button class="btn block" id="btnLive" hidden title="Keep measuring and update the trace and the result continuously">Start live view</button>
+                <div id="lockBox" class="stack" hidden>
+                  <button class="btn block" id="btnLock" title="Final board: capture once with the far end of the cable open, then lock. Needed for shorts and low-resistance faults.">Lock launch (cable open)</button>
+                  <small class="hint" id="lockState"></small>
+                </div>
                 <button class="btn block" id="btnDisconnect" hidden>Disconnect</button>
               </div>
+              <ol class="steps" id="measSteps" hidden>
+                <li>Clip the leads onto the circuit.</li>
+                <li>Press and <b>hold the measure button</b> on the board. Without it the board always reads "No cable detected".</li>
+                <li>Press <b>Capture</b> and keep holding until the result shows (the board's screen says "Measuring..." until then). In <b>live view</b>, hold it the whole time.</li>
+              </ol>
               <div id="virtBox" hidden>
                 <div class="sep">Simulated fault</div>
                 <div class="field"><label for="vKind">Type</label>
@@ -164,6 +173,7 @@
           <div class="card">
             <header><h2>Display</h2></header>
             <div class="body">
+              <div class="field"><label for="oVeh">Vehicle</label><select id="oVeh"></select></div>
               <div class="field"><label for="oOp">Vehicle body</label><input type="range" id="oOp" min="0" max="0.7" step="0.01" value="0.30"></div>
               <div class="field"><label for="oTh">Wire thickness</label><input type="range" id="oTh" min="0.4" max="4" step="0.1" value="1"></div>
               <div class="field"><label for="oLb">Labels</label><input type="checkbox" id="oLb" checked></div>
@@ -229,7 +239,7 @@
             <ol class="steps">
               <li>Connect a spare length of the same wire to the board and leave the far end open (not connected to anything).</li>
               <li><div class="field"><label for="cLen">Measure its length (m)</label><input type="number" id="cLen" min="0.2" step="0.01" value="3.00"></div></li>
-              <li><div class="stack"><button class="btn primary" id="btnCalCap">Capture and calibrate</button><button class="btn" id="btnCal">Use the last capture instead</button></div></li>
+              <li>On the final board, hold the measure button while it captures.<div class="stack"><button class="btn primary" id="btnCalCap">Capture and calibrate</button><button class="btn" id="btnCal">Use the last capture instead</button></div></li>
             </ol>
             <p class="hint" id="calOut"></p>
             <div class="stack" id="calSave" hidden style="grid-template-columns:1fr auto auto;align-items:center">
@@ -289,13 +299,13 @@
 <div class="toast" id="toast" hidden role="status"></div>
 <div id="printReport"></div>
 
-<script src="js/harness_data.js?v=11"></script>
-<script src="js/tdr.js?v=11"></script>
-<script src="js/chart.js?v=11"></script>
-<script src="js/device.js?v=11"></script>
-<script src="js/carmesh.js?v=11"></script>
-<script src="js/viewer.js?v=11"></script>
-<script src="js/demo.js?v=11"></script>
-<script src="js/app.js?v=11"></script>
+<script src="js/harness_data.js?v=14"></script>
+<script src="js/tdr.js?v=14"></script>
+<script src="js/chart.js?v=14"></script>
+<script src="js/device.js?v=14"></script>
+<script src="js/carmesh.js?v=14"></script>
+<script src="js/viewer.js?v=14"></script>
+<script src="js/demo.js?v=14"></script>
+<script src="js/app.js?v=14"></script>
 </body>
 </html>

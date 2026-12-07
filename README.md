@@ -32,6 +32,15 @@ The defaults match the firmware: binary sweep packets at 921600 baud, 1000 sampl
 
 The **Board log** under the Device card shows what the board reports and, after each capture, how many sweeps were used and why any were dropped.
 
+### On the final board (Build 12)
+
+- **Hold the measure button** for every capture, and the whole time in live view. Until it is pressed, the 10 kΩ pre-charge resistor is in series with the probe, so the board sees an open and the app says **No cable detected** even with a harness clamped on.
+- **Lock the launch once.** The DC-block caps C28/C29 move the baseline to mid-scale on a short, and then the launch edge can't be found from the levels, so shorts read as "short at the connector". Fix: connect a cable with the far end **open**, press **Capture**, then **Lock launch (cable open)**. The app saves the launch's sample index (it survives reloads) and uses it from then on. Press it again to unlock. If the log says "no edge at the locked launch" with a cable on, unlock and lock again. `node test/launch_lock.test.js` checks this on simulated final-board sweeps.
+- **The board's screen** shows "Measuring..." during a capture and the result after it. It is never updated while sweeping (a ~25 ms screen update during a sweep causes SAMPLER_OVERRUN). It also shows three errors the board finds on its own: **No clock** (Si5351 missing or not locked at boot, stays until reboot), **No laptop** (no heartbeat from the app for 2 s; clears when the app is back), and **Dropping sweeps** (more than half the sweeps of a capture missed more than 2 slots). The board works the same with the screen unplugged.
+- **Saturation:** when 5 or more samples of a board capture sit at the top of the ADC range, the verdict shows "Input saturated: result not valid" and the board's screen shows **Saturated**.
+
+Serial commands (app to board, firmware `main.cpp`): `S` start, `I` stop, `H` heartbeat every 500 ms, `V` asks for the build (the board answers `INFO: FW=12`), and `R:<label>|<big>|<note>` plus a newline for the screen: 21, 10 and 21 characters at most. The app sends `R` only to firmware that has said `FW=12` or later.
+
 ### Testing a plain cable on the bench
 
 Under **Circuit under test**, pick **BENCH_CABLE**.
@@ -53,13 +62,15 @@ If the page shows a red bar saying the files are from different versions, `index
 
 1. Install the **PlatformIO IDE** extension.
 2. Open the `firmware` folder in its own VS Code window (**File > Open Folder > firmware**). PlatformIO needs `platformio.ini` at the top of the window's folder.
-3. Use the PlatformIO toolbar at the bottom: check mark to build, arrow to upload. The serial monitor is already set to 921600.
+3. Use the PlatformIO toolbar at the bottom: check mark to build, arrow to upload. The serial monitor is already set to 921600. The first build downloads the screen libraries listed in `platformio.ini` (Adafruit SSD1306, GFX, BusIO).
 
-To check the firmware without hardware (Linux, macOS or WSL, with g++, Python 3 and Node.js): `sh firmware/host_test/run.sh`.
+`main.cpp` is the only sketch file. Don't add a `.ino` copy to `firmware/src`: PlatformIO and the Arduino IDE compile every file there, and a second `setup()`/`loop()` stops the build.
+
+To check the firmware without hardware (Linux, macOS or WSL, with g++, Python 3 and Node.js): `sh firmware/host_test/run.sh`. It also runs `main.cpp`'s own `setup()` and `loop()` against stubbed hardware to check the screen and the serial commands.
 
 ## Run the web app tests
 
-**Terminal > Run Task > Run web app tests**, or `node test/tdr.test.js` and `node test/device.test.js`. Needs Node.js.
+**Terminal > Run Task > Run web app tests**, or `node test/tdr.test.js`, `node test/device.test.js`, `node test/launch_lock.test.js` and `node test/screen.test.js`. Needs Node.js.
 
 ## The four tabs
 
