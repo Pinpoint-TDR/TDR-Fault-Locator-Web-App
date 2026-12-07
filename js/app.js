@@ -11,10 +11,10 @@
     get(k, d) { try { const v = localStorage.getItem('tdr.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
     set(k, v) { try { localStorage.setItem('tdr.' + k, JSON.stringify(v)); } catch (e) { /* storage blocked: fine */ } }
   };
-  const DEFAULTS = { vp: 0.66, z0: 120, rise: 3, minStep: 0.05, faultThr: 0.25, scale: 100000, zone: 75, benchFt: '', ignoreM: 0, maxRangeM: 35, openStepV: 2.4, proto: 'sweep', baud: 921600, avg: 4, interval: 100, cmd: 'MEASURE', valueMode: 'volts', bits: 12, vref: 3.3, dt: 1, timeUnit: 'auto', reanalyze: true };
+  const DEFAULTS = { vp: 0.66, z0: 120, rise: 3, minStep: 0.05, faultThr: 0.25, scale: 100000, zone: 75, benchFt: '', ignoreM: 0, maxRangeM: 35, openStepV: 2.4, proto: 'sweep', baud: 921600, avg: 4, interval: 100, cmd: 'MEASURE', valueMode: 'volts', bits: 12, vref: 3.3, dt: 1, timeUnit: 'auto', reanalyze: true, launchIdx: null };
   const saved = store.get('cfg', {}); if (saved && !saved.proto) { delete saved.baud; delete saved.cmd; delete saved.dt; }   // settings from before the binary-sweep protocol
   const S = { cfg: Object.assign({}, DEFAULTS, saved), harness: null, netName: null, net: null, raw: null, ref: null, cmp: null, label: '', result: null, dev: null, meshInfo: '', live: false, hist: [], log: [], calPending: false };
-  const BUILD = '11';   // must match <meta name="tdr-build"> in index.html
+  const BUILD = '12';   // must match <meta name="tdr-build"> in index.html
   const SAMPLE = window.TDR_HARNESS;
 
   /* ---------------------------------------------------------------- small helpers */
@@ -411,7 +411,20 @@
   /* ---------------------------------------------------------------- device */
   let liveT = 0;
   const sweepSerial = () => !!S.dev && S.dev.type === 'serial' && S.cfg.proto === 'sweep';
-  const sweepOpts = () => ({ avg: S.cfg.avg, bits: S.cfg.bits, vref: S.cfg.vref, interval: S.cfg.interval * 1e-6 });
+  const sweepOpts = () => ({ avg: S.cfg.avg, bits: S.cfg.bits, vref: S.cfg.vref, interval: S.cfg.interval * 1e-6, lockIdx: S.cfg.launchIdx != null ? S.cfg.launchIdx : null });
+
+  function lockState() {
+    const b = $('btnLock'), st = $('lockState'); if (!b) return; const on = S.cfg.launchIdx != null;
+    b.textContent = on ? 'Unlock launch' : 'Lock launch (cable open)';
+    st.textContent = on ? 'Launch locked at sample ' + S.cfg.launchIdx + '. Shorts and resistive faults read correctly.' : 'Not locked. Capture with the far end OPEN, then press Lock. Needed for shorts on the final board.';
+  }
+  function toggleLock() {
+    if (S.cfg.launchIdx != null) { S.cfg.launchIdx = null; save(); lockState(); log('Launch unlocked'); return; }
+    const L = S.dev && S.dev.obj && S.dev.obj.lastLaunch;
+    if (!L) { $('devErr').textContent = 'Capture first, with the far end of the cable open, then press Lock.'; return; }
+    if (S.result && S.result.conn && S.result.conn.kind === 'short') { $('devErr').textContent = 'The last capture looks shorted. Open the far end of the cable, capture again, then lock.'; return; }
+    S.cfg.launchIdx = L.idx; save(); lockState(); $('devErr').textContent = ''; log('Launch locked at sample ' + L.idx);
+  }
   function liveBtn() { const b = $('btnLive'); if (!b) return; b.textContent = S.live ? 'Stop live view' : 'Start live view'; b.classList.toggle('live', S.live); $('btnCapture').disabled = S.live; if (S.dev) $('devSub').textContent = S.live ? 'Live view is running. The trace and the result update continuously.' : (S.dev.type === 'virtual' ? 'Simulated board. Choose a fault, then capture.' : 'Ready. Press Capture to take a measurement.'); }
   async function toggleLive() {
     if (!S.dev) return; if (S.live) return stopLive();
@@ -438,6 +451,7 @@
     $('devSub').textContent = on ? (dev.type === 'virtual' ? 'Simulated board. Choose a fault, then capture.' : 'Ready. Press Capture to take a measurement.') : 'Connect the TDR board or load a scope file.';
     $('chipDev').lastElementChild.textContent = on ? dev.name : 'No device';
     $('btnConnect').hidden = on; $('btnVirtual').hidden = on; $('btnCapture').hidden = !on; $('btnDisconnect').hidden = !on; if ($('btnLive')) $('btnLive').hidden = !on; liveBtn(); refreshBranches(); $('virtBox').hidden = !(on && dev.type === 'virtual');
+    if ($('lockBox')) $('lockBox').hidden = !(on && dev.type === 'serial'); lockState();
   }
   function setCapturing(b, n) { const btn = $('btnCapture'); if (S.live) { btn.disabled = true; btn.textContent = 'Capture'; return; } btn.disabled = !!b; btn.textContent = b ? 'Receiving' + (n ? ' ' + n.toLocaleString() + ' samples' : '') + '...' : 'Capture'; }
   async function connectSerial() {
@@ -619,6 +633,7 @@
     step('device controls', () => {
       $('btnConnect').onclick = connectSerial; $('btnVirtual').onclick = connectVirtual; $('btnDisconnect').onclick = disconnect; $('btnCapture').onclick = capture;
       $('btnLive').onclick = toggleLive;
+      if ($('btnLock')) $('btnLock').onclick = toggleLock;
       $('btnFirstRun').onclick = () => { if (!S.dev) connectVirtual(); capture(); };
       $('vDist').oninput = (e) => { $('vDistVal').textContent = (+e.target.value).toFixed(2); };
       $('btnCsv').onclick = () => $('fileCsv').click(); $('btnRef').onclick = () => $('fileRef').click();

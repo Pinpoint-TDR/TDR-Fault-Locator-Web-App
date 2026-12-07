@@ -122,7 +122,11 @@
    *  that, but below the launch step when an open circuit right after it doubles the level. So the low stretch is found on a lightly
    *  smoothed copy with hysteresis (in below 25%, out above 33% of the swing), and the result is then snapped to the
    *  steepest rise next to that crossing. -> {idx (first sample after the rise), lo, hi} or null for a flat sweep. */
-  function sweepLaunch(v, minSwing) {
+  function sweepLaunch(v, minSwing, lockIdx) {
+    if (lockIdx != null && isFinite(lockIdx)) {
+      const Lk = lockedLaunch(v, minSwing, lockIdx); if (Lk) return Lk;
+      // no rise at the locked spot (short right at the connector, or a stale lock): fall back to the automatic finder below
+    }
     const n = v.length, sm = new Float64Array(n);
     for (let i = 0; i < n; i++) { let t = 0; for (let k = -2; k <= 2; k++) t += v[(i + k + n) % n]; sm[i] = t / 5; }
     const srt = Float64Array.from(sm).sort(), lo = srt[Math.floor(n * 0.02)], hi = srt[Math.floor(n * 0.98)], sw = hi - lo;
@@ -147,15 +151,33 @@
     return { idx, lo, hi };
   }
 
+  /** Launch from a locked sample index: the GPIO27 sync starts sample 0 from the same clock board, so the launch is at the
+   *  same index every sweep. Snaps to the steepest rise within +-LOCK_WIN samples of the lock. null if nothing rises there. */
+  const LOCK_WIN = 4;
+  function lockedLaunch(v, minSwing, lockIdx) {
+    const n = v.length, k0 = ((Math.round(lockIdx) % n) + n) % n;
+    const srt = Float64Array.from(v).sort(), lo = srt[Math.floor(n * 0.02)], hi = srt[Math.floor(n * 0.98)];
+    if (!(hi - lo > (minSwing || 0))) return null;
+    let idx = k0, d = -Infinity;
+    for (let j = -LOCK_WIN; j <= LOCK_WIN; j++) {
+      const i = (k0 + j + n) % n, sl = v[(i + 1) % n] - v[(i - 2 + n) % n];
+      if (sl > d) { d = sl; idx = i; }
+    }
+    if (!(d > 0.1 * (hi - lo))) return null;   // nothing rising at the locked spot
+    return { idx, lo, hi, locked: true };
+  }
+
   /** A1: compare one raw sweep with the reference sweep of this capture and rotate it so its launch edge lands on the
    *  reference's launch index. Rejected when the launch moved more than maxShift samples, or the baseline or step size
    *  jumped by more than tol of the step. -> {ok, sweep, shift, reason, launch} */
   function alignSweep(samples, ref, o) {
     o = Object.assign({ maxShift: 2, tol: 0.15 }, o || {});
-    const L = sweepLaunch(samples, 20);                    // 20 counts: ignore a sweep with no pulse in it
+    const L = sweepLaunch(samples, 20, o.lockIdx);         // 20 counts: ignore a sweep with no pulse in it
     if (!L) return { ok: false, reason: 'no launch edge' };
-    const n = samples.length, base = median16(samples, L.idx, -Math.min(200, Math.floor(n / 4)), -10), top = median16(samples, L.idx, 10, Math.min(200, Math.floor(n / 4)));
-    const launch = { idx: L.idx, base, step: top - base };
+    // when locked, measure the step on the incident only (3-8 samples after the edge), so a short or open does not change it
+    const n = samples.length, base = median16(samples, L.idx, -Math.min(200, Math.floor(n / 4)), -10);
+    const top = L.locked ? median16(samples, L.idx, 3, 9) : median16(samples, L.idx, 10, Math.min(200, Math.floor(n / 4)));
+    const launch = { idx: L.idx, base, step: top - base, lockMiss: o.lockIdx != null && !L.locked };
     if (!ref) return { ok: true, sweep: samples, shift: 0, launch };
     let shift = L.idx - ref.idx; if (shift > n / 2) shift -= n; if (shift < -n / 2) shift += n;
     if (Math.abs(shift) > o.maxShift) return { ok: false, shift, reason: 'launch moved ' + shift + ' samples', launch };
@@ -183,7 +205,7 @@
     const n = sweeps[0].length, full = Math.pow(2, o.bits) - 1;
     let v = new Float64Array(n);
     for (let i = 0; i < n; i++) { let a = 0; for (const s of sweeps) a += s[i]; v[i] = a / sweeps.length / full * o.vref; }
-    const L = o.rotate !== false ? sweepLaunch(v, 0.05) : null;
+    const L = o.rotate !== false ? sweepLaunch(v, 0.05, o.lockIdx) : null;
     if (L) {
       const bestEnd = L.idx;
       {
@@ -280,13 +302,14 @@
       const was = this.want > 0; this.want = 0; this.sweeps = []; this.live = false; clearTimeout(this.wait); clearInterval(this.kick);
       if (sendIdle && was) this._send('I').catch(() => {});
     }
-    _resetCounts() { this.cnt = { recv: 0, used: 0, dropOverrun: 0, dropAlign: 0, overruns: 0, missed: 0, skippedIds: 0 }; this.refL = null; this.badRun = 0; this.lastReason = ''; }
+    _resetCounts() { this.cnt = { recv: 0, used: 0, dropOverrun: 0, dropAlign: 0, overruns: 0, missed: 0, skippedIds: 0, lockMiss: 0 }; this.refL = null; this.badRun = 0; this.lastReason = ''; }
     /** A3: one line per capture for the board log. */
     _summary() {
       const c = this.cnt; if (!c || !c.recv) return '';
       return 'Used ' + c.used + ' of ' + c.recv + ' sweeps, ' + c.overruns + ' overrun' + (c.overruns === 1 ? '' : 's') + (this.lastIdx != null ? ' (last idx ' + this.lastIdx + ')' : '') +
         (c.dropOverrun ? ', ' + c.dropOverrun + ' dropped for missed ticks' : '') + (c.dropAlign ? ', ' + c.dropAlign + ' dropped for misalignment' + (this.lastReason ? ' (' + this.lastReason + ')' : '') : '') +
-        (c.skippedIds ? ', ' + c.skippedIds + ' sweep IDs never arrived' : '');
+        (c.skippedIds ? ', ' + c.skippedIds + ' sweep IDs never arrived' : '') +
+        (c.lockMiss ? ', ' + c.lockMiss + ' with no edge at the locked launch (automatic used; if this keeps happening with a cable on, unlock and lock again)' : '');
     }
     _info(m) { if (m && this.cb.onInfo) this.cb.onInfo(m); }
     _onSweep(samples, id) {
@@ -298,14 +321,14 @@
       const c = this.cnt; c.recv++; this.tot.recv++;
       if (this.skipNext) { this.skipNext = false; c.dropOverrun++; this.tot.dropped++; return this._checkGiveUp(); }
       // A1: line the sweep up on the launch edge of the first good sweep of this capture
-      const A = alignSweep(samples, this.refL, { maxShift: SerialDevice.MAX_SHIFT });
+      const A = alignSweep(samples, this.refL, { maxShift: SerialDevice.MAX_SHIFT, lockIdx: this.opt ? this.opt.lockIdx : null });
       if (!A.ok) {
         c.dropAlign++; this.tot.dropped++; this.lastReason = A.reason;
         // several rejects in a row in live view: the circuit itself changed (plugged in, wire moved), so start over from this sweep
         if (this.live && ++this.badRun >= 5 && A.launch) { this.refL = A.launch; this.sweeps = [samples]; this.badRun = 0; this._info('Live view: the trace changed, restarting the average'); }
         return this._checkGiveUp();
       }
-      this.badRun = 0; if (!this.refL) this.refL = A.launch;
+      this.badRun = 0; if (!this.refL) this.refL = A.launch; if (A.launch && A.launch.lockMiss) c.lockMiss++;
       c.used++; this.tot.used++;
       if (this.live) {                                      // live view: rolling average of the last `want` sweeps, one result per sweep
         this.sweeps.push(A.sweep); while (this.sweeps.length > this.want) this.sweeps.shift();
@@ -326,7 +349,9 @@
       else { const msg = 'Every sweep was rejected. ' + this._summary() + '. Check the GPIO27 sync line and the probe connection.'; this._info(this._summary()); this._endCapture(true); if (this.cb.onError) this.cb.onError(msg); }
     }
     _finish() {
-      const sweeps = this.sweeps, o = this.opt, sum = this._summary(); this._endCapture(true); this._info(sum);
+      const sweeps = this.sweeps, o = this.opt, sum = this._summary();
+      this.lastLaunch = this.refL ? { idx: this.refL.idx, locked: !!(o && o.lockIdx != null), n: sweeps[0].length } : null;
+      this._endCapture(true); this._info(sum);
       try { this.cb.onCapture(sweepsToText(sweeps, o)); } catch (e) { if (this.cb.onError) this.cb.onError(e.message || String(e)); }
     }
     /** text mode: send cmd + newline, collect lines. sweep mode: send 'S' until a packet arrives, average o.avg sweeps, send 'I'. */
